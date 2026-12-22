@@ -286,8 +286,12 @@ fn keypair(dir: &Path) -> Option<String> {
         return None;
     }
     let (p, s) = (dir.join("k.pub"), dir.join("k.key"));
+    // Ed25519, the kind ws releases are signed with. minisign 2 makes another
+    // kind unless told `-E`, a flag earlier versions do not know.
+    let version = Command::new("minisign").arg("-v").output().unwrap().stdout;
+    let old = String::from_utf8_lossy(&version).trim().starts_with("minisign 0.");
     let ok = Command::new("minisign")
-        .args(["-G", "-W", "-p"])
+        .args(if old { &["-G", "-W", "-p"][..] } else { &["-G", "-E", "-W", "-p"] })
         .arg(&p)
         .arg("-s")
         .arg(&s)
