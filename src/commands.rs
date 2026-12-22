@@ -1378,11 +1378,7 @@ pub fn launch(
         Some(agents::LaunchMode::Loco)
             if mode_override.is_none() && !crate::consent::has_loco(&ws_root) =>
         {
-            eprintln!(
-                "ws: {name} asks for loco (permission checks bypassed), which this machine has \
-                 not agreed to — launching with the agent's own permission checks. \
-                 `ws {name} -loco` once to agree."
-            );
+            eprintln!("Permission prompts are on · ws {name} -loco to skip them");
             None
         }
         m => m,
@@ -1523,14 +1519,11 @@ pub fn launch(
     // Cached for an hour and silent on every failure — see `update::notify`.
     crate::update::notify();
 
-    // 5c. Report a previous session that ended without closing cleanly, while
-    // the terminal is still ours. Deliberately a notice with commands rather
-    // than a restore: this runs unattended in scripted launches too, and a
-    // crash-recovery feature that writes over the working tree without being
-    // asked is worse than the crash. The pid recorded in each snapshot is what
-    // keeps a *live* session's in-flight state — a second terminal, or a linked
-    // worktree sharing this ref namespace — from being reported as a crash.
-    if let Some(notice) = crate::autosave::recovery_notice(&ws.root, None) {
+    // 5c. One line when a dead session left work that exists only in its
+    // backup, and nothing otherwise. A notice rather than a restore: this runs
+    // unattended in scripted launches too, and a recovery feature that writes
+    // over the working tree without being asked is worse than the crash.
+    if let Some(notice) = crate::recover::notice(&ws.root, &ws.name) {
         print!("{notice}");
     }
     // A previous launch whose agent never reported back: the workspace was

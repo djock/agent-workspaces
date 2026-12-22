@@ -286,6 +286,7 @@ ws <name> -sane                Apply edits without asking (remembered)
 ws <name> --fresh              Start a fresh agent session
 ws <name> --handoff            Include the latest handoff
 ws <name> --force              Take over a workspace another process holds
+ws <name> -recover             Get back work a crashed session left unsaved
 ws <base>@<feature>            Create a git worktree workspace, or open it
 ws <base>@<feature> -codex     Same launch flags as ws <name>; with any flag, creates and opens
 ws <base>@<feature> --merge    Merge it back and remove it
@@ -515,26 +516,24 @@ untracked files alike — as a git commit beside your branch, at
 stash: the staged/unstaged split you set up is exactly as you left it, and the
 snapshots never show up in `git log` or `git branch`.
 
-A session that ends normally deletes its own snapshot, so anything still there
-is a session that did not. The next launch says so:
+A session that ends normally deletes its own snapshot. When one is left behind,
+the next launch compares it with your files and your commits (every branch, and
+the latest stash), and speaks up only if some work exists nowhere else:
 
 ```
-A previous session ended without closing cleanly.
-  saved 2026-08-14T18:02:11+03:00 at refs/ws/session/0f9c-...
-    inspect:  git diff refs/ws/session/0f9c-...
-    restore:  git checkout refs/ws/session/0f9c-... -- .
-  discard:  git update-ref -d <ref>
+▌ Unsaved work can be recovered: 2 files from 14 Aug, 18:02 (ws my-project -recover)
 ```
 
-Nothing is restored for you — the notice hands you the commands and gets out of
-the way. If HEAD has moved since the snapshot was taken, the whole-tree restore
-is not offered at all, only the per-file one: replaying an hour-old tree over
-work you have since committed or rebased is the one outcome worse than the crash.
+`ws my-project -recover` lists those files and restores the ones you pick. It
+asks before replacing a file that is on disk, and leaves what you have staged
+alone. `--all` also lists older versions of files you have edited or committed
+since, and `clear` deletes the backups.
 
 A snapshot whose recording process is still running belongs to a live session
 (another terminal, or a `base@feature` worktree sharing the same ref namespace)
-and is never reported as a crash. Snapshots left by dead sessions are swept after
-a fortnight. Only changed trees are written, so an idle turn costs nothing.
+and is never reported. Agent runs started from another folder inside a session
+are not backed up. Snapshots left by dead sessions are swept after a fortnight.
+Only changed trees are written, so an idle turn costs nothing.
 
 ## Quiet notes in Claude Code (optional mod)
 

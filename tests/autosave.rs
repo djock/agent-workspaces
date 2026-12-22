@@ -104,36 +104,159 @@ fn a_clean_session_end_leaves_nothing_to_recover() {
     );
 }
 
-/// The whole point: the next launch tells you the work is there and how to get
-/// it. The snapshot here is left behind with no session-end, which is what a
-/// killed process leaves, and its recorded pid is dead.
+/// Launch `name` and hand back what it printed.
+fn launch(env: &Env, name: &str, root: &std::path::Path) -> String {
+    let claude = env.fake_claude();
+    let out = env
+        .cmd()
+        .env("WS_CLAUDE_BIN", &claude)
+        .env("WS_NO_EXEC", "1")
+        .current_dir(root)
+        .arg(name)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+/// A session that died after saving: pid 0 is never a running process.
+fn crash(env: &Env, name: &str, root: &std::path::Path, session: &str) {
+    hook(env, name, root, "stop", session).env("WS_SESSION_PID", "0").assert().success();
+}
+
+fn commit_all(root: &std::path::Path) {
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "-m", "saved"]);
+}
+
+/// The whole point: work that exists nowhere but in a backup is announced, in
+/// one line, with the command that gets it back and no git to copy.
 #[test]
-fn a_launch_after_a_crash_reports_the_snapshot_and_how_to_restore_it() {
+fn a_launch_reports_lost_work_in_one_line() {
     let env = Env::new();
     let proj = workspace(&env, "proj");
     std::fs::write(proj.join("a.txt"), "an hour of unsaved work\n").unwrap();
-    hook(&env, "proj", &proj, "stop", "conv-crashed").assert().success();
+    for i in 0..5 {
+        crash(&env, "proj", &proj, &format!("conv-{i}"));
+    }
+    std::fs::remove_file(proj.join("a.txt")).unwrap();
 
-    // Re-point the ref at an identical tree whose recorded pid cannot be
-    // running, standing in for the process that died.
-    let tree = git(&proj, &["rev-parse", "refs/ws/session/conv-crashed^{tree}"]);
-    let head = git(&proj, &["rev-parse", "HEAD"]);
-    let msg = format!("ws autosave\n\nws-base: {head}\nws-pid: 0\n");
-    let commit = git(&proj, &["commit-tree", &tree, "-m", &msg]);
-    git(&proj, &["update-ref", "refs/ws/session/conv-crashed", &commit]);
+    let out = launch(&env, "proj", &proj);
+    let lines: Vec<&str> = out.lines().filter(|l| l.contains("recover")).collect();
+    assert_eq!(lines.len(), 1, "{out}");
+    assert!(lines[0].contains("1 file") && lines[0].contains("ws proj -recover"), "{out}");
+    assert!(!out.contains("refs/") && !out.contains("HEAD"), "{out}");
+}
 
-    let claude = env.fake_claude();
-    env.cmd()
-        .env("WS_CLAUDE_BIN", &claude)
-        .env("WS_NO_EXEC", "1")
-        .current_dir(&proj)
-        .arg("proj")
+/// A crash does not touch the disk. While the files are still there, there is
+/// nothing to recover and nothing to say.
+#[test]
+fn a_crash_that_lost_nothing_is_silent() {
+    let env = Env::new();
+    let proj = workspace(&env, "proj");
+    std::fs::write(proj.join("a.txt"), "work\n").unwrap();
+    crash(&env, "proj", &proj, "conv-a");
+    assert!(!launch(&env, "proj", &proj).contains("recover"));
+
+    // Edited further since: the disk is ahead of the backup.
+    std::fs::write(proj.join("a.txt"), "work\nand more\n").unwrap();
+    assert!(!launch(&env, "proj", &proj).contains("recover"));
+}
+
+#[test]
+fn work_committed_since_is_silent() {
+    let env = Env::new();
+    let proj = workspace(&env, "proj");
+    std::fs::write(proj.join("same.txt"), "work\n").unwrap();
+    std::fs::write(proj.join("draft.txt"), "first draft\n").unwrap();
+    crash(&env, "proj", &proj, "conv-a");
+    std::fs::write(proj.join("draft.txt"), "final\n").unwrap();
+    commit_all(&proj);
+    // Committed and later removed on purpose: still in history, not lost.
+    std::fs::remove_file(proj.join("same.txt")).unwrap();
+    commit_all(&proj);
+    assert!(!launch(&env, "proj", &proj).contains("recover"));
+}
+
+/// `git checkout -- file` over uncommitted edits: the file exists, the work does not.
+#[test]
+fn edits_that_were_reverted_are_reported() {
+    let env = Env::new();
+    let proj = workspace(&env, "proj");
+    std::fs::write(proj.join("tracked.txt"), "an hour of edits\n").unwrap();
+    crash(&env, "proj", &proj, "conv-a");
+    git(&proj, &["checkout", "--", "tracked.txt"]);
+    assert!(launch(&env, "proj", &proj).contains("ws proj -recover"));
+}
+
+#[test]
+fn recover_lists_the_files_in_plain_words() {
+    let env = Env::new();
+    let proj = workspace(&env, "proj");
+    let recover = |args: &[&str]| {
+        let out = env.cmd().current_dir(&proj).args(args).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+    assert!(recover(&["proj", "-recover"]).contains("Nothing to recover"));
+
+    std::fs::write(proj.join("lost note.txt"), "one\ntwo\n").unwrap();
+    std::fs::write(proj.join("kept.txt"), "draft\n").unwrap();
+    crash(&env, "proj", &proj, "conv-a");
+    std::fs::remove_file(proj.join("lost note.txt")).unwrap();
+    std::fs::write(proj.join("kept.txt"), "final\n").unwrap();
+
+    let out = recover(&["proj", "-recover"]);
+    assert!(out.contains("lost note.txt") && out.contains("2 lines"), "{out}");
+    assert!(!out.contains("kept.txt") && out.contains("--all"), "{out}");
+    assert!(!out.contains("refs/"), "{out}");
+    assert!(recover(&["proj", "-recover", "--all"]).contains("kept.txt"));
+}
+
+/// An agent run started from another folder inherits this workspace's env. Its
+/// start was ignored, but every turn it ended still backed up this workspace.
+#[test]
+fn a_session_started_elsewhere_leaves_no_backup() {
+    let env = Env::new();
+    let proj = workspace(&env, "proj");
+    std::fs::write(proj.join("a.txt"), "work\n").unwrap();
+    let start = |cwd: &std::path::Path, source: &str| {
+        let body = serde_json::json!({
+            "session_id": "conv-x", "source": source, "cwd": cwd.to_str().unwrap()
+        });
+        hook(&env, "proj", &proj, "session-start", "conv-x")
+            .write_stdin(body.to_string())
+            .assert()
+            .success();
+    };
+    start(env.home.path(), "startup");
+    hook(&env, "proj", &proj, "stop", "conv-x").assert().success();
+    hook(&env, "proj", &proj, "session-end", "conv-x").assert().success();
+    assert_eq!(git(&proj, &["for-each-ref", "refs/ws/session"]), "");
+    let timeline = std::fs::read_to_string(proj.join(".ws/timeline.jsonl")).unwrap_or_default();
+    assert!(!timeline.contains("\"closed\""), "{timeline}");
+
+    // The same conversation opened here is this workspace's again.
+    start(&proj, "resume");
+    hook(&env, "proj", &proj, "stop", "conv-x").assert().success();
+    assert!(git(&proj, &["for-each-ref", "refs/ws/session"]).contains("conv-x"));
+}
+
+/// `/clear` after the agent moved to another folder is still our session.
+#[test]
+fn a_cleared_session_keeps_its_backups_wherever_it_stands() {
+    let env = Env::new();
+    let proj = workspace(&env, "proj");
+    std::fs::write(proj.join("a.txt"), "work\n").unwrap();
+    let body = serde_json::json!({
+        "session_id": "conv-x", "source": "clear", "cwd": env.home.path().to_str().unwrap()
+    });
+    hook(&env, "proj", &proj, "session-start", "conv-x")
+        .write_stdin(body.to_string())
         .assert()
-        .success()
-        .stdout(predicate::str::contains("ended without closing cleanly"))
-        .stdout(predicate::str::contains("refs/ws/session/conv-crashed"))
-        .stdout(predicate::str::contains("git checkout"))
-        .stdout(predicate::str::contains("resumes the previous conversation; it never restores"));
+        .success();
+    hook(&env, "proj", &proj, "stop", "conv-x").assert().success();
+    assert!(git(&proj, &["for-each-ref", "refs/ws/session"]).contains("conv-x"));
 }
 
 /// A snapshot whose owner is still running belongs to a live session — a second
@@ -152,6 +275,7 @@ fn a_live_sessions_snapshot_is_not_reported_at_launch() {
         .env("WS_SESSION_PID", std::process::id().to_string())
         .assert()
         .success();
+    std::fs::remove_file(proj.join("a.txt")).unwrap();
 
     let claude = env.fake_claude();
     env.cmd()
@@ -161,7 +285,7 @@ fn a_live_sessions_snapshot_is_not_reported_at_launch() {
         .arg("proj")
         .assert()
         .success()
-        .stdout(predicate::str::contains("ended without closing cleanly").not());
+        .stdout(predicate::str::contains("-recover").not());
 }
 
 /// Outside a git repo there is nothing to snapshot, and the hook must still
@@ -198,28 +322,5 @@ fn a_snapshot_from_another_checkout_is_not_reported_here() {
         .arg("proj")
         .assert()
         .success()
-        .stdout(predicate::str::contains("ended without closing cleanly").not());
-}
-
-/// agy reports no session end, so a snapshot it leaves is not called a crash.
-#[test]
-fn an_agy_snapshot_is_reported_without_claiming_a_crash() {
-    let env = Env::new();
-    let proj = workspace(&env, "proj");
-    std::fs::write(proj.join("a.txt"), "work\n").unwrap();
-    hook(&env, "proj", &proj, "stop", "conv-agy")
-        .env("WS_AGENT", "agy")
-        .env("WS_SESSION_PID", "0")
-        .assert()
-        .success();
-    let claude = env.fake_claude();
-    env.cmd()
-        .env("WS_CLAUDE_BIN", &claude)
-        .env("WS_NO_EXEC", "1")
-        .current_dir(&proj)
-        .arg("proj")
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("does not report a clean exit"))
-        .stdout(predicate::str::contains("refs/ws/session/conv-agy"));
+        .stdout(predicate::str::contains("-recover").not());
 }

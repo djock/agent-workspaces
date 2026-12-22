@@ -36,7 +36,12 @@ pub fn run(args: Vec<String>) -> Result<()> {
             if handler == "user-prompt" {
                 confirm_agy_resume(&h);
             }
+            // A session ws turned away at its start is not this workspace's at any
+            // later point either. Redaction still runs: it only protects.
+            let foreign = !matches!(handler, "session-start" | "secret-redact")
+                && current_ws().is_some_and(|ws| foreign_sessions(&ws).contains(&h.session_id));
             let out = match handler {
+                _ if foreign => None,
                 "session-start" => session_start(&h),
                 // agy runs this hook before every model call of a turn, not
                 // once per prompt; only the turn's first call is a prompt.
@@ -85,8 +90,14 @@ fn session_start(h: &hookio::HookInput) -> Option<String> {
                 h.cwd, h.session_id
             ),
         );
+        // Only a start. `/clear` in our own session reports wherever the agent
+        // happens to stand, and turning that away would stop its backups.
+        if h.source == "startup" {
+            let _ = set_foreign(&ws, &h.session_id, true);
+        }
         return None;
     }
+    let _ = set_foreign(&ws, &h.session_id, false);
 
     // audit log
     let _ = append_log(&ws, &format!("session started (source: {})", h.source));
@@ -253,6 +264,42 @@ fn started_outside(ws: &Workspace, h: &hookio::HookInput) -> bool {
         (Ok(root), Ok(cwd)) => !cwd.starts_with(root),
         _ => false,
     }
+}
+
+/// Sessions that carry this workspace's env but started outside it, one id per
+/// line. Recorded at the start because later hooks cannot tell: an agent's cwd
+/// moves during a session, so only where it *started* says whose it is.
+fn foreign_sessions(ws: &Workspace) -> Vec<String> {
+    std::fs::read_to_string(foreign_path(ws))
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+fn foreign_path(ws: &Workspace) -> PathBuf {
+    ws.local_dir().join("foreign-sessions")
+}
+
+fn set_foreign(ws: &Workspace, id: &str, foreign: bool) -> Result<()> {
+    /// A script can start dozens at once; far more than that is history.
+    const KEEP: usize = 500;
+    let id = id.trim();
+    if id.is_empty() || foreign_sessions(ws).iter().any(|s| s == id) == foreign {
+        return Ok(());
+    }
+    let path = foreign_path(ws);
+    crate::txn::transaction(&path, || {
+        let mut ids = foreign_sessions(ws);
+        ids.retain(|s| s != id);
+        if foreign {
+            ids.push(id.to_string());
+        }
+        let from = ids.len().saturating_sub(KEEP);
+        crate::atomic::atomic_write(&path, ids[from..].join("\n") + "\n")
+    })
 }
 
 /// Record which agent session this workspace is now on, and the lineage if it

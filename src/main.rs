@@ -30,6 +30,7 @@ mod picker;
 mod prompts;
 mod queue;
 mod readme;
+mod recover;
 mod registry;
 mod rewrite;
 mod rollover;
@@ -82,6 +83,7 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
         Cmd::Whoami => commands::whoami()?,
         Cmd::Who { name } => commands::who(name)?,
         Cmd::Conversations { name } => conversations::run(name)?,
+        Cmd::Recover { name, all } => recover::run(name, all)?,
         Cmd::Rotate { name } => commands::rotate(name)?,
         Cmd::Task(c) => commands::task(c)?,
         Cmd::Msg(c) => commands::msg(c)?,

@@ -1054,7 +1054,7 @@ fn a_remembered_loco_needs_this_machines_consent() {
 
     let out = launch_cmd(&env, &shim).arg("cl").output().unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("not agreed to"), "{stderr}");
+    assert!(stderr.contains("Permission prompts are on · ws cl -loco to skip them"), "{stderr}");
     let last = |log: String| log.lines().rfind(|l| l.starts_with("ARGS:")).unwrap().to_string();
     assert!(!last(env.argv_log()).contains("dangerously"), "{}", env.argv_log());
 
