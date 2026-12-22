@@ -26,6 +26,7 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 - Agent runs started from another folder inside a ws session no longer leave
   backups of this workspace, get its Stop reminders, or record a `closed` row.
+- Updated `serde_json` past RUSTSEC-2026-0649, -0650 and -0659.
 
 ## [0.22.0] — 2026-11-25
 
