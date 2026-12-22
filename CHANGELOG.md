@@ -6,6 +6,27 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.23.0] — 2026-12-22
+
+### Changed
+
+- A launch no longer prints a wall of git commands after a crash. It says one
+  line when some work exists only in a backup, and nothing when your files or
+  commits already have it.
+- The notice for a workspace whose remembered `-loco` this machine has not
+  agreed to is one short line.
+
+### Added
+
+- `ws <name> -recover` lists work a crashed session left unsaved, restores the
+  files you pick, and can clear the backups. `--all` includes older versions of
+  files you have changed since.
+
+### Fixed
+
+- Agent runs started from another folder inside a ws session no longer leave
+  backups of this workspace, get its Stop reminders, or record a `closed` row.
+
 ## [0.22.0] — 2026-11-25
 
 ### Fixed

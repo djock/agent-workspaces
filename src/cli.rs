@@ -73,6 +73,12 @@ pub enum Cmd {
     Conversations {
         name: Option<String>,
     },
+    /// `ws <name> -recover` — work that exists only in a crashed session's backup.
+    Recover {
+        name: String,
+        /// Also list versions the user has since moved past.
+        all: bool,
+    },
     Rotate {
         name: Option<String>,
     },
@@ -200,6 +206,8 @@ pub fn help_text() -> &'static str {
          \x20 ws <name> --force            take over a workspace another process holds\n\
          \x20                                (without --force you are offered the\n\
          \x20                                choice: open a feature, force, new, cancel)\n\
+         \x20 ws <name> -recover           get back work a crashed session left unsaved\n\
+         \x20                                (--all also lists older versions)\n\
          \n\
          Browse\n\
          \x20 ws                           pick a workspace from a list (arrow keys,\n\
@@ -615,6 +623,9 @@ pub fn parse(args: Vec<String>) -> Result<Cmd> {
             if rest.first().map(String::as_str) == Some("-done") {
                 return parse_done_flags(Some(name.to_string()), rest.into_iter().skip(1));
             }
+            if rest.first().map(String::as_str) == Some("-recover") {
+                return parse_recover(name, &rest[1..]);
+            }
             let (mut merge, mut from_session) = (false, false);
             let mut launch = LaunchFlags::default();
             let mut it = rest.into_iter();
@@ -659,6 +670,9 @@ pub fn parse(args: Vec<String>) -> Result<Cmd> {
                     // thing it asks about is named the same way a launch names
                     // it — `ws <base> -features`, not `ws -features <base>`.
                     "-features" => features = true,
+                    "-recover" if launch.is_empty() => {
+                        return parse_recover(name, &it.collect::<Vec<_>>());
+                    }
                     "--porcelain" => porcelain = true,
                     other => {
                         if !launch.take(name, other, &mut it)? {
@@ -686,6 +700,15 @@ pub fn parse(args: Vec<String>) -> Result<Cmd> {
             Ok(Cmd::Launch { name: name.to_string(), agent, mode, fresh, force, handoff })
         }
     }
+}
+
+fn parse_recover(name: &str, rest: &[String]) -> Result<Cmd> {
+    let all = match rest {
+        [] => false,
+        [a] if a == "--all" => true,
+        _ => bail!("usage: ws <name> -recover [--all]"),
+    };
+    Ok(Cmd::Recover { name: name.to_string(), all })
 }
 
 /// The flags that shape a launch, shared by `ws <name>` and `ws <base>@<feature>`.
@@ -1144,6 +1167,16 @@ mod tests {
     #[test]
     fn an_unknown_task_subcommand_is_rejected() {
         assert!(super::parse(vec!["-task".into(), "drain".into()]).is_err());
+    }
+
+    #[test]
+    fn recover_parses_for_workspaces_and_worktrees() {
+        let want = |name: &str, all| Cmd::Recover { name: name.into(), all };
+        assert_eq!(p(&["proj", "-recover"]), want("proj", false));
+        assert_eq!(p(&["proj", "-recover", "--all"]), want("proj", true));
+        assert_eq!(p(&["proj@fix", "-recover"]), want("proj@fix", false));
+        assert!(super::parse(vec!["proj".into(), "-recover".into(), "--al".into()]).is_err());
+        assert!(super::parse(vec!["proj".into(), "-loco".into(), "-recover".into()]).is_err());
     }
 
     #[test]

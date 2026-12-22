@@ -9,7 +9,7 @@
 //! by `refs/ws/session/<conversation>`. Nothing touches the user's index, HEAD,
 //! stash, or working tree, so a snapshot can be taken mid-turn without the
 //! agent (or the user, in another terminal) ever noticing. Recovery is
-//! `git checkout <ref> -- <path>`, and the snapshots are invisible to
+//! `ws <name> -recover` (see `recover`), and the snapshots are invisible to
 //! `git log`/`git branch` because they live outside `refs/heads`.
 //!
 //! Two rules keep this honest:
@@ -18,10 +18,10 @@
 //!   checkout read, wrote and deleted each other's snapshots — and a worktree
 //!   shares its parent's ref namespace, so this is the ordinary case, not an
 //!   exotic one.
-//! * **A restore is offered only when HEAD has not moved.** Each snapshot
-//!   records the commit it sat on. If HEAD has since moved, a whole-tree restore
-//!   would write an hour-old tree over committed work, so the notice points at
-//!   per-file inspection instead.
+//! * **Restoring is per file.** Each snapshot records the commit it sat on, so
+//!   `recover` can tell what is missing from both the disk and later commits. A
+//!   whole-tree restore would write an hour-old tree over newer work.
+
 use anyhow::{Context, Result};
 use std::path::Path;
 
@@ -83,8 +83,7 @@ const START_TRAILER: &str = "ws-start:";
 /// namespace, so without it a sibling checkout reported (and offered to restore
 /// over itself) a tree that was never its own.
 const WORKTREE_TRAILER: &str = "ws-worktree:";
-/// The agent whose session took it. agy reports no session end, so its
-/// snapshots outlive every exit, clean or not.
+/// The agent whose session took it, for whoever reads the commit.
 const AGENT_TRAILER: &str = "ws-agent:";
 
 /// The env var a launch sets to its own pid. ws `exec`s into the agent, so
@@ -240,9 +239,7 @@ pub struct Snapshot {
     pub start: Option<String>,
     /// The checkout it was taken in; `None` for snapshots older ws wrote.
     pub worktree: Option<String>,
-    /// The agent whose session took it.
-    pub agent: Option<String>,
-    /// Human-readable, for the notice.
+    /// ISO 8601, in the local time it was taken.
     pub when: String,
     /// The same instant as seconds since the epoch, for `gc`. Taken from git
     /// rather than computed, so a snapshot written by another machine with a
@@ -282,7 +279,6 @@ pub fn all(root: &Path) -> Vec<Snapshot> {
                 pid: trailer(PID_TRAILER).and_then(|p| p.parse().ok()),
                 start: trailer(START_TRAILER),
                 worktree: trailer(WORKTREE_TRAILER),
-                agent: trailer(AGENT_TRAILER),
                 refname,
                 commit,
                 when,
@@ -337,62 +333,6 @@ pub fn orphans(root: &Path, conversation: Option<&str>) -> Vec<Snapshot> {
         .collect()
 }
 
-/// What to tell the user at launch about a crashed session's snapshot.
-///
-/// Deliberately a notice and a command rather than an automatic restore: this
-/// runs before an agent session starts, and overwriting the working tree without
-/// being asked is precisely the failure mode a crash-recovery feature must not
-/// have.
-pub fn recovery_notice(root: &Path, conversation: Option<&str>) -> Option<String> {
-    let orphans = orphans(root, conversation);
-    if orphans.is_empty() {
-        return None;
-    }
-    let head_now = head(root);
-    let quiet = |s: &Snapshot| {
-        s.agent.as_deref().is_some_and(|a| {
-            crate::agents::for_id(a).is_ok_and(|ag| !ag.supports_event("SessionEnd"))
-        })
-    };
-    let mut out = if orphans.iter().all(quiet) {
-        // No exit signal exists for these, so "crashed" would be a guess.
-        String::from(
-            "A previous session left a snapshot (its agent does not report a clean exit, so \
-             it may simply have ended).\n",
-        )
-    } else {
-        String::from("A previous session ended without closing cleanly.\n")
-    };
-    for s in &orphans {
-        out.push_str(&format!("  saved {} at {}\n", s.when, s.refname));
-        match (&s.base, &head_now) {
-            // The tree it was taken from is still the tree you are on, so the
-            // whole-tree restore is safe to offer.
-            (Some(base), Some(now)) if base == now => {
-                out.push_str(&format!(
-                    "    inspect:  git diff {}\n    restore:  git checkout {} -- .\n",
-                    s.refname, s.refname
-                ));
-            }
-            // HEAD moved: a whole-tree restore would put an old tree over work
-            // that has since been committed or rebased.
-            _ => {
-                out.push_str(&format!(
-                    "    HEAD has moved since it was saved — restoring everything would \
-                     overwrite committed work.\n    inspect:  git diff {} -- <path>\n    \
-                     restore one file: git checkout {} -- <path>\n",
-                    s.refname, s.refname
-                ));
-            }
-        }
-    }
-    out.push_str(
-        "  discard:  git update-ref -d <ref>\n\
-         \n  Choosing `y` below resumes the previous conversation; it never restores this snapshot.\n",
-    );
-    Some(out)
-}
-
 /// Drop this conversation's snapshot. Called when a session ends cleanly: what
 /// is left behind is what `orphans` reports as a crash, so a clean exit must
 /// leave nothing.
@@ -402,6 +342,14 @@ pub fn discard(root: &Path, conversation: &str) {
     // The index is kept between turns for the stat cache, so it outlives the
     // snapshot unless it is removed with it.
     remove_index_for_ref(root, &refname);
+}
+
+/// Delete one snapshot and its index. Only the version that was looked at: if a
+/// session has written to the ref since, it stays.
+pub fn forget(root: &Path, s: &Snapshot) {
+    if crate::git::ok(root, &["update-ref", "-d", &s.refname, &s.commit]).is_ok() {
+        remove_index_for_ref(root, &s.refname);
+    }
 }
 
 /// Delete snapshots older than `max_age_days` that no live process owns.
@@ -421,8 +369,7 @@ pub fn gc(root: &Path, conversation: Option<&str>, max_age_days: i64) {
             continue;
         }
         if (now - s.when_unix) > max_age_days * 86_400 {
-            let _ = crate::git::maybe(root, &["update-ref", "-d", &s.refname]);
-            remove_index_for_ref(root, &s.refname);
+            forget(root, &s);
         }
     }
 }
@@ -598,34 +545,6 @@ mod tests {
 
         let found = orphans(d.path(), Some("conv-new"));
         assert_eq!(found.len(), 1, "a dead session's snapshot must be reported: {found:?}");
-
-        let notice = recovery_notice(d.path(), Some("conv-new")).expect("a notice");
-        assert!(notice.contains("ended without closing cleanly"), "{notice}");
-        // HEAD has not moved, so the whole-tree restore is safe to offer.
-        assert!(notice.contains("checkout"), "{notice}");
-        assert!(!notice.contains("HEAD has moved"), "{notice}");
-    }
-
-    /// The refusal that matters: a whole-tree restore onto a moved HEAD
-    /// writes an hour-old tree over work that has since been committed.
-    #[test]
-    fn a_moved_head_downgrades_the_offer_to_per_file() {
-        let d = repo();
-        let p = d.path();
-        std::fs::write(p.join("a.txt"), "unsaved\n").unwrap();
-        snapshot(p, "conv-dead").unwrap().unwrap();
-        let tree =
-            crate::git::ok(p, &["rev-parse", &format!("{}^{{tree}}", ref_name("conv-dead"))])
-                .unwrap()
-                .trim()
-                .to_string();
-        let msg = format!("ws autosave\n\n{BASE_TRAILER} 0000000000000000000000000000000000000000\n{PID_TRAILER} 0\n");
-        let c = crate::git::ok(p, &["commit-tree", &tree, "-m", &msg]).unwrap();
-        crate::git::ok(p, &["update-ref", &ref_name("conv-dead"), c.trim()]).unwrap();
-
-        let notice = recovery_notice(p, Some("conv-new")).expect("a notice");
-        assert!(notice.contains("HEAD has moved"), "{notice}");
-        assert!(!notice.contains("checkout {} -- .\n"), "no whole-tree restore: {notice}");
     }
 
     /// A linked worktree's `.git` is a file holding a gitdir pointer, not a
@@ -668,7 +587,7 @@ mod tests {
         let d = TempDir::new().unwrap();
         assert_eq!(snapshot(d.path(), "conv-1").unwrap(), None);
         assert!(all(d.path()).is_empty());
-        assert_eq!(recovery_notice(d.path(), Some("conv-1")), None);
+        assert_eq!(crate::recover::notice(d.path(), "plain"), None);
     }
 
     #[test]
